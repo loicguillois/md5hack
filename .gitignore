@@ -2,3 +2,5 @@ md5hack
 md5hack_cpu
 *.o
 password.txt
+*.exe
+*.obj

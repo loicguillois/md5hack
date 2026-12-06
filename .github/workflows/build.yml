@@ -28,3 +28,31 @@ jobs:
         with:
           name: md5hack_cpu
           path: md5hack_cpu
+
+  build-windows:
+    name: Windows version (MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build Windows version
+        shell: cmd
+        run: cl /O2 /W3 /Fe:md5hack_cpu.exe src\md5hack_cpu.c
+
+      - name: Show binary
+        shell: cmd
+        run: dir md5hack_cpu.exe
+
+      - name: Quick test
+        shell: cmd
+        run: md5hack_cpu.exe 202cb962ac59075b964b07152d234b70 3
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack_cpu-windows
+          path: md5hack_cpu.exe

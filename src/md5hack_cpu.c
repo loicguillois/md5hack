@@ -29,14 +29,45 @@
  *   ./md5hack_cpu a906449d5769fa7361d7ecc6aa3f6d28 6    → finds "123abc"
  */
 
+/* On Windows/MSVC, silence deprecation warnings for sscanf etc. */
+#ifdef _WIN32
+#  define _CRT_SECURE_NO_WARNINGS 1
+#else
 /* Enable POSIX extensions for clock_gettime / CLOCK_MONOTONIC */
-#define _POSIX_C_SOURCE 199309L
+#  define _POSIX_C_SOURCE 199309L
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * PORTABLE MONOTONIC TIMER
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * clock_gettime(CLOCK_MONOTONIC) is POSIX-only. On Windows we use
+ * QueryPerformanceCounter instead. monotonic_seconds() returns a
+ * monotonically increasing time in seconds (the absolute origin is
+ * arbitrary; only differences are meaningful).
+ */
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+static double monotonic_seconds(void) {
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)freq.QuadPart;
+}
+#else
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════════
  * MD5 IMPLEMENTATION (RFC 1321)
@@ -296,8 +327,7 @@ int main(int argc, char *argv[]) {
            (unsigned long long)keyspace);
     printf("  ==============================================\n\n");
 
-    struct timespec t_start, t_now;
-    clock_gettime(CLOCK_MONOTONIC, &t_start);
+    double t_start = monotonic_seconds();
 
     /*
      * The main bruteforce loop: try every index from 0 to keyspace-1.
@@ -330,9 +360,7 @@ int main(int argc, char *argv[]) {
             hash[2] == target[2] && hash[3] == target[3]) {
 
             /* Found it! */
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                           + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+            double elapsed = monotonic_seconds() - t_start;
 
             char result[16];
             for (int i = 0; i < length; i++) result[i] = (char)password[i];
@@ -351,9 +379,7 @@ int main(int argc, char *argv[]) {
 
         /* Progress display every 10 million candidates */
         if ((idx & 0xFFFFFF) == 0 && idx > 0) {
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                           + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+            double elapsed = monotonic_seconds() - t_start;
             double speed = idx / elapsed;
             double pct = 100.0 * idx / keyspace;
 
