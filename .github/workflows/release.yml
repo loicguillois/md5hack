@@ -9,28 +9,104 @@ permissions:
   contents: write
 
 jobs:
-  build:
-    name: Build CPU version
+  build-linux:
+    name: Build CPU version (Linux)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build
         run: make cpu
+      - name: Rename for release
+        run: mv md5hack_cpu md5hack_cpu-linux-x64
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: md5hack_cpu
-          path: md5hack_cpu
+          name: md5hack_cpu-linux
+          path: md5hack_cpu-linux-x64
+
+  build-windows:
+    name: Build CPU version (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        shell: cmd
+        run: cl /O2 /W3 /Fe:md5hack_cpu-windows-x64.exe src\md5hack_cpu.c
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack_cpu-windows
+          path: md5hack_cpu-windows-x64.exe
+
+  build-linux-gpu:
+    name: Build GPU version (Linux, CUDA)
+    # Pinned: CUDA 12.5 has no apt packages for ubuntu-latest (26.04) yet.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.5.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart-dev"]'
+      - name: Build
+        run: nvcc -O3 -arch=sm_61 --use_fast_math -cudart static -o md5hack-linux-x64 src/main.cu
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack-gpu-linux
+          path: md5hack-linux-x64
+
+  build-windows-gpu:
+    name: Build GPU version (Windows, CUDA)
+    # Pinned: CUDA 12.5 supports MSVC 2017-2022 only; windows-latest ships VS 2025.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        with:
+          cuda: '12.5.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+      - name: Build
+        shell: cmd
+        run: nvcc -O3 -arch=sm_61 --use_fast_math -cudart static -o md5hack-windows-x64.exe src\main.cu
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack-gpu-windows
+          path: md5hack-windows-x64.exe
 
   release:
     name: Publish release
     runs-on: ubuntu-latest
-    needs: [build]
+    needs: [build-linux, build-windows, build-linux-gpu, build-windows-gpu]
     steps:
-      - name: Download binary
+      - name: Download Linux CPU binary
         uses: actions/download-artifact@v4
         with:
-          name: md5hack_cpu
+          name: md5hack_cpu-linux
+
+      - name: Download Windows CPU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: md5hack_cpu-windows
+
+      - name: Download Linux GPU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: md5hack-gpu-linux
+
+      - name: Download Windows GPU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: md5hack-gpu-windows
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -44,12 +120,30 @@ jobs:
 
             ### Binaries
 
-            - `md5hack_cpu` — CPU-only version (no GPU required)
-            - GPU version requires CUDA toolkit: build with `make gpu`
+            CPU versions (no GPU required, run anywhere):
+            - `md5hack_cpu-linux-x64` — Linux
+            - `md5hack_cpu-windows-x64.exe` — Windows
+
+            GPU versions (CUDA, require an NVIDIA GPU + driver):
+            - `md5hack-linux-x64` — Linux
+            - `md5hack-windows-x64.exe` — Windows
+
+            > GPU binaries are statically linked against the CUDA runtime,
+            > so no CUDA toolkit install is needed to run them — only a
+            > compatible NVIDIA GPU and driver.
 
             ### Usage
             ```
-            ./md5hack_cpu <md5_hash> <password_length>
+            # CPU (Linux / Windows)
+            ./md5hack_cpu-linux-x64 <md5_hash> <password_length>
+            md5hack_cpu-windows-x64.exe <md5_hash> <password_length>
+
+            # GPU (Linux / Windows)
+            ./md5hack-linux-x64 <md5_hash> <password_length>
+            md5hack-windows-x64.exe <md5_hash> <password_length>
             ```
           files: |
-            md5hack_cpu
+            md5hack_cpu-linux-x64
+            md5hack_cpu-windows-x64.exe
+            md5hack-linux-x64
+            md5hack-windows-x64.exe

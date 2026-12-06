@@ -56,6 +56,11 @@
  *   ./md5hack a906449d5769fa7361d7ecc6aa3f6d28 6    -> finds "123abc"
  */
 
+/* On Windows/MSVC (nvcc host compiler), silence deprecation warnings */
+#ifdef _WIN32
+#  define _CRT_SECURE_NO_WARNINGS 1
+#endif
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -64,6 +69,32 @@
 
 #include "md5_gpu.cuh"
 #include "charset.cuh"
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * PORTABLE MONOTONIC TIMER
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * clock_gettime(CLOCK_MONOTONIC) is POSIX-only. On Windows we use
+ * QueryPerformanceCounter instead. monotonic_seconds() returns a
+ * monotonically increasing wall-clock time in seconds (the absolute
+ * origin is arbitrary; only differences are meaningful).
+ */
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+static double monotonic_seconds(void) {
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)freq.QuadPart;
+}
+#else
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════════
  * KERNEL CONFIGURATION — TUNING FOR GTX 1080 (PASCAL, SM 6.1)
@@ -126,7 +157,6 @@ __constant__ uint32_t d_target[4];
  *   6. On match: atomically claim the "found" flag and write result
  */
 __global__ void bruteforce_kernel(uint64_t offset,
-                                  int length,
                                   char *result,
                                   int *found) {
 
@@ -154,12 +184,12 @@ __global__ void bruteforce_kernel(uint64_t offset,
     uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x + offset;
 
     /*
-     * Generate the password candidate.
-     * The index is treated as a number in base 62 and each "digit"
-     * maps to a character in the charset (see charset.cuh).
+     * Generate the password candidate: prefix + middle(idx) + suffix.
+     * The middle is the index written in base d_charset_size; the fixed
+     * prefix/suffix come from constant memory (see charset.cuh).
      */
-    uint8_t password[16];
-    index_to_password(idx, length, password);
+    uint8_t password[64];
+    index_to_candidate(idx, password);
 
     /*
      * Compute MD5 hash of the candidate password.
@@ -168,7 +198,7 @@ __global__ void bruteforce_kernel(uint64_t offset,
      * See md5_gpu.cuh for the full implementation.
      */
     uint32_t hash[4];
-    md5_hash(password, (uint32_t)length, hash);
+    md5_hash(password, (uint32_t)d_total_len, hash);
 
     /*
      * Compare with target hash (4 × 32-bit word comparison).
@@ -189,10 +219,10 @@ __global__ void bruteforce_kernel(uint64_t offset,
          * same password (unlikely but possible with overlapping batches).
          */
         if (atomicExch(found, 1) == 0) {
-            for (int i = 0; i < length; i++) {
+            for (int i = 0; i < d_total_len; i++) {
                 result[i] = (char)password[i];
             }
-            result[length] = '\0';
+            result[d_total_len] = '\0';
         }
     }
 }
@@ -235,24 +265,26 @@ static int hex_to_hash(const char *hex, uint32_t out[4]) {
 }
 
 /*
- * compute_keyspace — Total number of candidates for a given length
+ * compute_keyspace — Number of candidates to test
  *
- * With charset size N = 62 (a-z, A-Z, 0-9) and password length L:
- *   keyspace = 62^L
+ * Only the brute-forced middle characters count (prefix and suffix are
+ * fixed). With charset size N and mid_len M middle characters:
+ *   keyspace = N^M
  *
- *   Length 3:  238,328 candidates            (instant)
- *   Length 4:  14,776,336                     (instant)
- *   Length 5:  916,132,832                    (< 1 second)
- *   Length 6:  56,800,235,584                 (~38 seconds)
- *   Length 7:  3,521,614,606,208              (~39 minutes)
- *   Length 8:  218,340,105,584,896            (~40 hours)
+ * For the default charset (N = 62) with no prefix/suffix, M equals the
+ * password length, so this is the classic 62^L.
  *
  * uint64_t can hold up to 62^10 ≈ 8.4 × 10^17 before overflow.
  */
-static uint64_t compute_keyspace(int length) {
+static uint64_t compute_keyspace(int charset_size, int mid_len, int *overflow) {
     uint64_t total = 1;
-    for (int i = 0; i < length; i++) {
-        total *= CHARSET_SIZE;
+    *overflow = 0;
+    for (int i = 0; i < mid_len; i++) {
+        if (total > UINT64_MAX / (uint64_t)charset_size) {
+            *overflow = 1;
+            return 0;
+        }
+        total *= (uint64_t)charset_size;
     }
     return total;
 }
@@ -265,24 +297,66 @@ int main(int argc, char *argv[]) {
 
     /* ── Argument parsing ────────────────────────────────────────────
      *
-     * We expect exactly 2 arguments:
-     *   argv[1] = MD5 hash as 32 hex characters
-     *   argv[2] = expected password length (1–15)
+     *   md5hack <md5_hash> <length> [--hex] [--prefix STR] [--suffix STR]
+     *
+     * The two positional arguments (hash and length) may appear in any
+     * order relative to the flags.
      */
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s <md5_hash> <length>\n", argv[0]);
+    const char *hex_hash   = NULL;
+    int         length     = -1;
+    int         hex_mode   = 0;
+    const char *prefix_arg = "";
+    const char *suffix_arg = "";
+    int         positional = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--hex") == 0) {
+            hex_mode = 1;
+        } else if (strcmp(argv[i], "--prefix") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "Error: --prefix requires a value\n");
+                return 1;
+            }
+            prefix_arg = argv[i];
+        } else if (strcmp(argv[i], "--suffix") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "Error: --suffix requires a value\n");
+                return 1;
+            }
+            suffix_arg = argv[i];
+        } else if (argv[i][0] == '-' && argv[i][1] == '-') {
+            fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
+            return 1;
+        } else if (positional == 0) {
+            hex_hash = argv[i];
+            positional++;
+        } else if (positional == 1) {
+            length = atoi(argv[i]);
+            positional++;
+        } else {
+            fprintf(stderr, "Error: too many arguments\n");
+            return 1;
+        }
+    }
+
+    if (positional != 2 || hex_hash == NULL) {
+        fprintf(stderr,
+            "Usage: %s <md5_hash> <length> [--hex] [--prefix STR] [--suffix STR]\n",
+            argv[0]);
         fprintf(stderr, "  md5_hash : 32-character hex MD5 hash to crack\n");
-        fprintf(stderr, "  length   : expected password length\n");
-        fprintf(stderr, "\nExample:\n");
+        fprintf(stderr, "  length   : total password length (1-%d)\n", MAX_PASSWORD_LEN);
+        fprintf(stderr, "  --hex    : use the 0-9 a-f charset (16 chars) instead of a-z A-Z 0-9\n");
+        fprintf(stderr, "  --prefix : fixed leading characters (must be in the active charset)\n");
+        fprintf(stderr, "  --suffix : fixed trailing characters (must be in the active charset)\n");
+        fprintf(stderr, "\nExamples:\n");
         fprintf(stderr, "  %s 202cb962ac59075b964b07152d234b70 3\n", argv[0]);
+        fprintf(stderr, "  %s 900150983cd24fb0d6963f7d28e17f72 3 --hex\n", argv[0]);
+        fprintf(stderr, "  %s <hash> 6 --prefix AZ --suffix 8\n", argv[0]);
         return 1;
     }
 
-    const char *hex_hash = argv[1];
-    int length = atoi(argv[2]);
-
-    if (length < 1 || length > 15) {
-        fprintf(stderr, "Error: length must be between 1 and 15\n");
+    if (length < 1 || length > MAX_PASSWORD_LEN) {
+        fprintf(stderr, "Error: length must be between 1 and %d\n", MAX_PASSWORD_LEN);
         return 1;
     }
 
@@ -292,6 +366,43 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "Error: invalid MD5 hash (expected 32 hex characters)\n");
         return 1;
     }
+
+    /* ── Build the job: charset + fixed prefix/suffix ───────────────── */
+    const char *cs      = hex_mode ? hex_charset      : full_charset;
+    int         cs_size = hex_mode ? HEX_CHARSET_SIZE : FULL_CHARSET_SIZE;
+    const char *cs_name = hex_mode ? "0-9 a-f"        : "a-z A-Z 0-9";
+
+    int plen = (int)strlen(prefix_arg);
+    int slen = (int)strlen(suffix_arg);
+
+    if (plen > MAX_PASSWORD_LEN || slen > MAX_PASSWORD_LEN ||
+        plen + slen > length) {
+        fprintf(stderr,
+            "Error: prefix (%d) + suffix (%d) must not exceed length (%d)\n",
+            plen, slen, length);
+        return 1;
+    }
+
+    /* Validate that every fixed character belongs to the active charset */
+    for (int i = 0; i < plen; i++) {
+        if (char_in_charset(prefix_arg[i], cs, cs_size) < 0) {
+            fprintf(stderr,
+                "Error: prefix character '%c' is not in the %s charset\n",
+                prefix_arg[i], cs_name);
+            return 1;
+        }
+    }
+    for (int i = 0; i < slen; i++) {
+        if (char_in_charset(suffix_arg[i], cs, cs_size) < 0) {
+            fprintf(stderr,
+                "Error: suffix character '%c' is not in the %s charset\n",
+                suffix_arg[i], cs_name);
+            return 1;
+        }
+    }
+
+    int mid_len   = length - plen - slen;
+    int total_len = length;
 
     /* ── GPU memory setup ────────────────────────────────────────────
      *
@@ -312,14 +423,50 @@ int main(int argc, char *argv[]) {
      */
     cudaMemcpyToSymbol(d_target, target, sizeof(target));
 
+    /* Upload the active charset and the fixed prefix/suffix + lengths
+     * into constant memory, where every thread reads them cheaply. */
+    uint8_t h_prefix[64] = {0};
+    uint8_t h_suffix[64] = {0};
+    for (int i = 0; i < plen; i++) h_prefix[i] = (uint8_t)prefix_arg[i];
+    for (int i = 0; i < slen; i++) h_suffix[i] = (uint8_t)suffix_arg[i];
+
+    cudaMemcpyToSymbol(d_charset,      cs,         cs_size);
+    cudaMemcpyToSymbol(d_charset_size, &cs_size,   sizeof(int));
+    cudaMemcpyToSymbol(d_prefix,       h_prefix,   sizeof(h_prefix));
+    cudaMemcpyToSymbol(d_prefix_len,   &plen,      sizeof(int));
+    cudaMemcpyToSymbol(d_suffix,       h_suffix,   sizeof(h_suffix));
+    cudaMemcpyToSymbol(d_suffix_len,   &slen,      sizeof(int));
+    cudaMemcpyToSymbol(d_mid_len,      &mid_len,   sizeof(int));
+    cudaMemcpyToSymbol(d_total_len,    &total_len, sizeof(int));
+
     char *d_result;
     int *d_found;
-    cudaMalloc(&d_result, 16);
+    cudaMalloc(&d_result, 128);
     cudaMalloc(&d_found, sizeof(int));
     cudaMemset(d_found, 0, sizeof(int));
 
-    /* Compute the total number of candidates to test */
-    uint64_t keyspace = compute_keyspace(length);
+    /* Compute the number of candidates to test (N^mid_len) */
+    int ks_overflow;
+    uint64_t keyspace = compute_keyspace(cs_size, mid_len, &ks_overflow);
+    if (ks_overflow) {
+        fprintf(stderr,
+            "Error: keyspace too large for %d brute-forced characters "
+            "(reduce length or pin more characters via --prefix/--suffix)\n",
+            mid_len);
+        cudaFree(d_result);
+        cudaFree(d_found);
+        return 1;
+    }
+
+    /* Build a human-readable pattern like "AZ????8" */
+    char pattern[80];
+    {
+        int k = 0;
+        for (int i = 0; i < plen; i++)    pattern[k++] = prefix_arg[i];
+        for (int i = 0; i < mid_len; i++) pattern[k++] = '?';
+        for (int i = 0; i < slen; i++)    pattern[k++] = suffix_arg[i];
+        pattern[k] = '\0';
+    }
 
     /* ── Display banner ──────────────────────────────────────────────
      *
@@ -332,7 +479,12 @@ int main(int argc, char *argv[]) {
     printf("  ==============================================\n");
     printf("  Target  : %s\n", hex_hash);
     printf("  Length  : %d\n", length);
-    printf("  Charset : a-z A-Z 0-9 (%d chars)\n", CHARSET_SIZE);
+    printf("  Charset : %s (%d chars)\n", cs_name, cs_size);
+    if (plen || slen) {
+        printf("  Prefix  : \"%.*s\" (%d)\n", plen, prefix_arg, plen);
+        printf("  Suffix  : \"%.*s\" (%d)\n", slen, suffix_arg, slen);
+        printf("  Pattern : %s  (%d chars to find)\n", pattern, mid_len);
+    }
     printf("  Keyspace: %llu candidates\n",
            (unsigned long long)keyspace);
     printf("  ==============================================\n\n");
@@ -355,8 +507,7 @@ int main(int argc, char *argv[]) {
      * (wall clock) and is not affected by NTP adjustments or system
      * clock changes.
      */
-    struct timespec t_start, t_now;
-    clock_gettime(CLOCK_MONOTONIC, &t_start);
+    double t_start = monotonic_seconds();
 
     int h_found = 0;
     uint64_t tested = 0;
@@ -372,7 +523,7 @@ int main(int argc, char *argv[]) {
          * the same arguments but different blockIdx.x and threadIdx.x.
          */
         bruteforce_kernel<<<BLOCKS_PER_GRID, THREADS_PER_BLOCK>>>(
-            offset, length, d_result, d_found
+            offset, d_result, d_found
         );
 
         /*
@@ -393,9 +544,7 @@ int main(int argc, char *argv[]) {
          * (carriage return). fflush is needed because stdout is
          * line-buffered and \r doesn't trigger a flush.
          */
-        clock_gettime(CLOCK_MONOTONIC, &t_now);
-        double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                       + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+        double elapsed = monotonic_seconds() - t_start;
         double speed = tested / elapsed;
         double pct = 100.0 * tested / keyspace;
 
@@ -416,13 +565,11 @@ int main(int argc, char *argv[]) {
      * (GPU memory). We copy it back to host memory with cudaMemcpy.
      */
     if (h_found) {
-        char h_result[16] = {0};
-        cudaMemcpy(h_result, d_result, length, cudaMemcpyDeviceToHost);
-        h_result[length] = '\0';
+        char h_result[128] = {0};
+        cudaMemcpy(h_result, d_result, total_len, cudaMemcpyDeviceToHost);
+        h_result[total_len] = '\0';
 
-        clock_gettime(CLOCK_MONOTONIC, &t_now);
-        double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                       + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+        double elapsed = monotonic_seconds() - t_start;
 
         printf("  FOUND: \"%s\"\n", h_result);
         printf("  Time : %.3f seconds\n", elapsed);

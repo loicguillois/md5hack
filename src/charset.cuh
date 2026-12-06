@@ -76,9 +76,16 @@
  *   Length 7:  3,521,614,606,208       (~3.5 trillion)
  *   Length 8:  218,340,105,584,896     (~218 trillion)
  */
-#define CHARSET_SIZE 62
+#define FULL_CHARSET_SIZE 62
+#define HEX_CHARSET_SIZE  16
+#define MAX_CHARSET_SIZE  62   /* buffer size for the active charset   */
+#define MAX_PASSWORD_LEN  64
 
-__constant__ char d_charset[CHARSET_SIZE] = {
+/*
+ * Host-side charset tables. The active one (default or --hex) is copied
+ * into the device constant d_charset at startup via cudaMemcpyToSymbol.
+ */
+static const char full_charset[FULL_CHARSET_SIZE] = {
     /* Lowercase letters (indices 0–25) */
     'a','b','c','d','e','f','g','h','i','j','k','l','m',
     'n','o','p','q','r','s','t','u','v','w','x','y','z',
@@ -88,6 +95,38 @@ __constant__ char d_charset[CHARSET_SIZE] = {
     /* Digits (indices 52–61) */
     '0','1','2','3','4','5','6','7','8','9'
 };
+
+/* 0-9 a-f — valid lowercase hexadecimal digits (16 characters) */
+static const char hex_charset[HEX_CHARSET_SIZE] = {
+    '0','1','2','3','4','5','6','7','8','9',
+    'a','b','c','d','e','f'
+};
+
+/* Return the position of c in a charset, or -1 if absent (host helper) */
+static int char_in_charset(char c, const char *cs, int n) {
+    for (int i = 0; i < n; i++) {
+        if (cs[i] == c) return i;
+    }
+    return -1;
+}
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * DEVICE JOB DESCRIPTION (CONSTANT MEMORY)
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * The active charset, the fixed prefix/suffix, and the derived lengths
+ * all live in __constant__ memory — broadcast to every thread in a warp
+ * at register speed. The host fills these with cudaMemcpyToSymbol before
+ * launching the kernels.
+ */
+__constant__ char    d_charset[MAX_CHARSET_SIZE];
+__constant__ int     d_charset_size;
+__constant__ uint8_t d_prefix[64];
+__constant__ int     d_prefix_len;
+__constant__ uint8_t d_suffix[64];
+__constant__ int     d_suffix_len;
+__constant__ int     d_mid_len;    /* number of brute-forced middle chars */
+__constant__ int     d_total_len;  /* prefix_len + mid_len + suffix_len   */
 
 /* ═══════════════════════════════════════════════════════════════════════
  * INDEX-TO-PASSWORD CONVERSION
@@ -104,23 +143,28 @@ __constant__ char d_charset[CHARSET_SIZE] = {
  *   - Take modulo 62 again → second character
  *   - Repeat for each position
  *
- * This is O(length) with no memory allocation, no branches in the
- * inner loop (thanks to #pragma unroll), and reads from fast constant
- * memory cache.
+ * The candidate is assembled as: prefix + middle(idx) + suffix.
+ * The prefix and suffix are fixed (from constant memory); only the
+ * middle d_mid_len characters are derived from the thread's index.
+ * 'out' receives d_total_len bytes (no terminator).
  *
- * #pragma unroll tells the CUDA compiler to fully unroll the loop —
- * instead of a loop with a branch, it generates 16 sequential
- * if-guarded blocks. Since 'length' is uniform across all threads in
- * a warp, the if-guards don't cause warp divergence.
+ * The loop bounds (d_prefix_len, d_mid_len, d_suffix_len) are uniform
+ * across every thread in a warp, so there is no warp divergence and
+ * reads come from the fast constant-memory cache.
  */
 __device__ __forceinline__
-void index_to_password(uint64_t idx, int length, uint8_t *out) {
-    #pragma unroll
-    for (int i = 0; i < 16; i++) {
-        if (i < length) {
-            out[i] = (uint8_t)d_charset[idx % CHARSET_SIZE];
-            idx /= CHARSET_SIZE;
-        }
+void index_to_candidate(uint64_t idx, uint8_t *out) {
+    int p = d_prefix_len;
+    for (int i = 0; i < p; i++) {
+        out[i] = d_prefix[i];
+    }
+    for (int i = 0; i < d_mid_len; i++) {
+        out[p + i] = (uint8_t)d_charset[idx % d_charset_size];
+        idx /= d_charset_size;
+    }
+    int s = p + d_mid_len;
+    for (int i = 0; i < d_suffix_len; i++) {
+        out[s + i] = d_suffix[i];
     }
 }
 

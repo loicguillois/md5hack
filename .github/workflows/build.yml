@@ -28,3 +28,104 @@ jobs:
         with:
           name: md5hack_cpu
           path: md5hack_cpu
+
+  build-windows:
+    name: Windows version (MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build Windows version
+        shell: cmd
+        run: cl /O2 /W3 /Fe:md5hack_cpu.exe src\md5hack_cpu.c
+
+      - name: Show binary
+        shell: cmd
+        run: dir md5hack_cpu.exe
+
+      - name: Quick test
+        shell: cmd
+        run: md5hack_cpu.exe 202cb962ac59075b964b07152d234b70 3
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack_cpu-windows
+          path: md5hack_cpu.exe
+
+  # ── GPU (CUDA) builds ─────────────────────────────────────────────
+  # GitHub-hosted runners have no NVIDIA GPU, so these jobs COMPILE the
+  # CUDA version (proving it builds) but cannot run it. Execution needs
+  # an actual NVIDIA GPU + driver.
+
+  build-linux-gpu:
+    name: GPU version (CUDA, Linux)
+    # Pinned: CUDA 12.5 has no apt packages for ubuntu-latest (26.04) yet.
+    runs-on: ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        id: cuda-toolkit
+        with:
+          cuda: '12.5.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart-dev"]'
+
+      - name: Show nvcc version
+        run: nvcc --version
+
+      - name: Build GPU version
+        run: nvcc -O3 -arch=sm_61 --use_fast_math -cudart static -o md5hack src/main.cu
+
+      - name: Show binary (compile-only; no GPU on runner to execute it)
+        run: ls -lh md5hack
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack-gpu-linux
+          path: md5hack
+
+  build-windows-gpu:
+    name: GPU version (CUDA, Windows)
+    # Pinned: CUDA 12.5 supports MSVC 2017-2022 only; windows-latest ships VS 2025.
+    runs-on: windows-2022
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install CUDA toolkit
+        uses: Jimver/cuda-toolkit@v0.2.19
+        id: cuda-toolkit
+        with:
+          cuda: '12.5.1'
+          method: 'network'
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+
+      - name: Show nvcc version
+        shell: cmd
+        run: nvcc --version
+
+      - name: Build GPU version
+        shell: cmd
+        run: nvcc -O3 -arch=sm_61 --use_fast_math -cudart static -o md5hack.exe src\main.cu
+
+      - name: Show binary (compile-only; no GPU on runner to execute it)
+        shell: cmd
+        run: dir md5hack.exe
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: md5hack-gpu-windows
+          path: md5hack.exe

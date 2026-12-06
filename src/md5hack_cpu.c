@@ -29,14 +29,45 @@
  *   ./md5hack_cpu a906449d5769fa7361d7ecc6aa3f6d28 6    → finds "123abc"
  */
 
+/* On Windows/MSVC, silence deprecation warnings for sscanf etc. */
+#ifdef _WIN32
+#  define _CRT_SECURE_NO_WARNINGS 1
+#else
 /* Enable POSIX extensions for clock_gettime / CLOCK_MONOTONIC */
-#define _POSIX_C_SOURCE 199309L
+#  define _POSIX_C_SOURCE 199309L
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * PORTABLE MONOTONIC TIMER
+ * ═══════════════════════════════════════════════════════════════════════
+ *
+ * clock_gettime(CLOCK_MONOTONIC) is POSIX-only. On Windows we use
+ * QueryPerformanceCounter instead. monotonic_seconds() returns a
+ * monotonically increasing time in seconds (the absolute origin is
+ * arbitrary; only differences are meaningful).
+ */
+#ifdef _WIN32
+#  define WIN32_LEAN_AND_MEAN
+#  include <windows.h>
+static double monotonic_seconds(void) {
+    LARGE_INTEGER freq, counter;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)freq.QuadPart;
+}
+#else
+static double monotonic_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════════
  * MD5 IMPLEMENTATION (RFC 1321)
@@ -85,33 +116,53 @@ static const uint32_t T[64] = {
 };
 
 /*
- * md5_hash — Compute MD5 of a short message (≤ 55 bytes)
+ * md5_hash — Compute the MD5 digest of a message up to MAX_PASSWORD_LEN bytes
  *
- * Identical algorithm to the GPU version:
- *   1. Pad message into a 512-bit block
- *   2. Initialize state (a, b, c, d)
- *   3. Run 64 rounds of mixing
- *   4. Output final state
+ * Processes the message in 512-bit (64-byte) blocks with standard RFC 1321
+ * padding, so messages that span two blocks (56–64+ bytes) are handled
+ * correctly — not just the single-block (≤ 55 byte) case.
+ *
+ * Identical algorithm to the GPU version (md5_gpu.cuh).
  */
 static void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
-    uint32_t M[16];
-    int i;
+    /* Running MD5 state (RFC 1321 initial values) */
+    uint32_t h0 = 0x67452301;
+    uint32_t h1 = 0xefcdab89;
+    uint32_t h2 = 0x98badcfe;
+    uint32_t h3 = 0x10325476;
 
-    /* Zero the message block and pack input bytes (little-endian) */
-    for (i = 0; i < 16; i++) M[i] = 0;
-    for (i = 0; i < (int)len; i++) {
-        M[i >> 2] |= (uint32_t)msg[i] << ((i & 3) << 3);
-    }
+    /* Number of 64-byte blocks after padding (0x80 marker + 8-byte length):
+     * the smallest count whose capacity covers len + 9 bytes. */
+    uint32_t nblocks = (len + 8) / 64 + 1;
+    uint64_t bitlen  = (uint64_t)len * 8;
 
-    /* MD5 padding: 0x80 marker + length in bits at position 14 */
-    M[len >> 2] |= (uint32_t)0x80 << ((len & 3) << 3);
-    M[14] = len << 3;
+    for (uint32_t blk = 0; blk < nblocks; blk++) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; i++) M[i] = 0;
 
-    /* Initial hash values (RFC 1321) */
-    uint32_t a = 0x67452301;
-    uint32_t b = 0xefcdab89;
-    uint32_t c = 0x98badcfe;
-    uint32_t d = 0x10325476;
+        /* Fill this block: message bytes, the 0x80 end marker at byte
+         * offset 'len', zero padding elsewhere (little-endian word order). */
+        uint32_t base = blk * 64;
+        for (uint32_t i = 0; i < 64; i++) {
+            uint32_t gi = base + i;
+            uint32_t bval;
+            if (gi < len)        bval = msg[gi];
+            else if (gi == len)  bval = 0x80;
+            else                 bval = 0;
+            M[i >> 2] |= bval << ((i & 3) << 3);
+        }
+
+        /* The 64-bit message length (in bits) goes in the final block */
+        if (blk == nblocks - 1) {
+            M[14] = (uint32_t)(bitlen & 0xffffffffu);
+            M[15] = (uint32_t)(bitlen >> 32);
+        }
+
+        /* Per-block working state, seeded from the running hash */
+        uint32_t a = h0;
+        uint32_t b = h1;
+        uint32_t c = h2;
+        uint32_t d = h3;
 
     /* Round 1: F function */
     MD5_STEP(F, a, b, c, d, M[ 0],  7, T[ 0])
@@ -186,23 +237,37 @@ static void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
     MD5_STEP(I, b, c, d, a, M[ 9], 21, T[63])
 
     /* Final addition */
-    out[0] = a + 0x67452301;
-    out[1] = b + 0xefcdab89;
-    out[2] = c + 0x98badcfe;
-    out[3] = d + 0x10325476;
+        /* Merkle–Damgård: fold this block's result into the running state */
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+    }
+
+    out[0] = h0;
+    out[1] = h1;
+    out[2] = h2;
+    out[3] = h3;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
- * CHARACTER SET AND CANDIDATE GENERATION
+ * CHARACTER SETS AND CANDIDATE GENERATION
  * ═══════════════════════════════════════════════════════════════════════
  *
- * Same charset as the CUDA version: a-z A-Z 0-9 (62 characters).
- * Same base-62 conversion from index to password string.
+ * Two charsets are available (same as the CUDA version):
+ *   default : a-z A-Z 0-9        (62 characters)
+ *   --hex   : 0-9 a-f            (16 characters, lowercase hex digits)
+ *
+ * In addition, a fixed prefix and/or suffix can be pinned: only the
+ * middle characters are brute-forced. The total password length is the
+ * value passed on the command line; prefix + middle + suffix = length.
  */
 
-#define CHARSET_SIZE 62
+#define FULL_CHARSET_SIZE 62
+#define HEX_CHARSET_SIZE  16
+#define MAX_PASSWORD_LEN  64
 
-static const char charset[CHARSET_SIZE] = {
+static const char full_charset[FULL_CHARSET_SIZE] = {
     'a','b','c','d','e','f','g','h','i','j','k','l','m',
     'n','o','p','q','r','s','t','u','v','w','x','y','z',
     'A','B','C','D','E','F','G','H','I','J','K','L','M',
@@ -210,11 +275,52 @@ static const char charset[CHARSET_SIZE] = {
     '0','1','2','3','4','5','6','7','8','9'
 };
 
-/* Convert an index to a password candidate (base-62 encoding) */
-static void index_to_password(uint64_t idx, int length, uint8_t *out) {
-    for (int i = 0; i < length; i++) {
-        out[i] = (uint8_t)charset[idx % CHARSET_SIZE];
-        idx /= CHARSET_SIZE;
+static const char hex_charset[HEX_CHARSET_SIZE] = {
+    '0','1','2','3','4','5','6','7','8','9',
+    'a','b','c','d','e','f'
+};
+
+/* Return the position of c in the charset, or -1 if not present */
+static int char_in_charset(char c, const char *cs, int n) {
+    for (int i = 0; i < n; i++) {
+        if (cs[i] == c) return i;
+    }
+    return -1;
+}
+
+/*
+ * A cracking job: which charset to use, the fixed prefix/suffix, and how
+ * many middle characters are brute-forced. Shared shape with the GPU
+ * version (there the same data lives in __constant__ memory).
+ */
+typedef struct {
+    const char *charset;      /* active charset                         */
+    int   charset_size;       /* number of characters in it             */
+    uint8_t prefix[64];       /* fixed leading characters               */
+    int   prefix_len;
+    uint8_t suffix[64];       /* fixed trailing characters              */
+    int   suffix_len;
+    int   mid_len;            /* number of brute-forced middle chars    */
+    int   total_len;          /* prefix_len + mid_len + suffix_len      */
+} job_t;
+
+/*
+ * Convert a middle-index into a full candidate: prefix, then the middle
+ * characters (base-N encoding of idx), then suffix. 'out' receives
+ * total_len bytes (no terminator).
+ */
+static void index_to_candidate(uint64_t idx, const job_t *j, uint8_t *out) {
+    int p = j->prefix_len;
+    for (int i = 0; i < p; i++) {
+        out[i] = j->prefix[i];
+    }
+    for (int i = 0; i < j->mid_len; i++) {
+        out[p + i] = (uint8_t)j->charset[idx % j->charset_size];
+        idx /= j->charset_size;
+    }
+    int s = p + j->mid_len;
+    for (int i = 0; i < j->suffix_len; i++) {
+        out[s + i] = j->suffix[i];
     }
 }
 
@@ -238,11 +344,17 @@ static int hex_to_hash(const char *hex, uint32_t out[4]) {
     return 0;
 }
 
-/* Compute 62^length */
-static uint64_t compute_keyspace(int length) {
+/* Compute charset_size^mid_len (the number of candidates to test).
+ * Sets *overflow to 1 if the result does not fit in uint64_t. */
+static uint64_t compute_keyspace(int charset_size, int mid_len, int *overflow) {
     uint64_t total = 1;
-    for (int i = 0; i < length; i++) {
-        total *= CHARSET_SIZE;
+    *overflow = 0;
+    for (int i = 0; i < mid_len; i++) {
+        if (total > UINT64_MAX / (uint64_t)charset_size) {
+            *overflow = 1;
+            return 0;
+        }
+        total *= (uint64_t)charset_size;
     }
     return total;
 }
@@ -261,20 +373,68 @@ static uint64_t compute_keyspace(int length) {
 
 int main(int argc, char *argv[]) {
 
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s <md5_hash> <length>\n", argv[0]);
+    /* ── Argument parsing ────────────────────────────────────────────
+     *
+     *   md5hack_cpu <md5_hash> <length> [--hex] [--prefix STR] [--suffix STR]
+     *
+     * The two positional arguments (hash and length) may appear in any
+     * order relative to the flags.
+     */
+    const char *hex_hash   = NULL;
+    int         length     = -1;
+    int         hex_mode   = 0;
+    const char *prefix_arg = "";
+    const char *suffix_arg = "";
+    int         positional = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--hex") == 0) {
+            hex_mode = 1;
+        } else if (strcmp(argv[i], "--prefix") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "Error: --prefix requires a value\n");
+                return 1;
+            }
+            prefix_arg = argv[i];
+        } else if (strcmp(argv[i], "--suffix") == 0) {
+            if (++i >= argc) {
+                fprintf(stderr, "Error: --suffix requires a value\n");
+                return 1;
+            }
+            suffix_arg = argv[i];
+        } else if (argv[i][0] == '-' && argv[i][1] == '-') {
+            fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
+            return 1;
+        } else if (positional == 0) {
+            hex_hash = argv[i];
+            positional++;
+        } else if (positional == 1) {
+            length = atoi(argv[i]);
+            positional++;
+        } else {
+            fprintf(stderr, "Error: too many arguments\n");
+            return 1;
+        }
+    }
+
+    if (positional != 2 || hex_hash == NULL) {
+        fprintf(stderr,
+            "Usage: %s <md5_hash> <length> [--hex] [--prefix STR] [--suffix STR]\n",
+            argv[0]);
         fprintf(stderr, "  md5_hash : 32-character hex MD5 hash to crack\n");
-        fprintf(stderr, "  length   : expected password length\n");
-        fprintf(stderr, "\nExample:\n");
+        fprintf(stderr, "  length   : total password length (1-%d)\n", MAX_PASSWORD_LEN);
+        fprintf(stderr, "  --hex    : use the 0-9 a-f charset (16 chars) instead of a-z A-Z 0-9\n");
+        fprintf(stderr, "  --prefix : fixed leading characters (must be in the active charset)\n");
+        fprintf(stderr, "  --suffix : fixed trailing characters (must be in the active charset)\n");
+        fprintf(stderr, "\nExamples:\n");
         fprintf(stderr, "  %s 202cb962ac59075b964b07152d234b70 3\n", argv[0]);
+        fprintf(stderr, "  %s 900150983cd24fb0d6963f7d28e17f72 3 --hex\n", argv[0]);
+        fprintf(stderr, "  %s <hash> 6 --prefix AZ --suffix 8\n", argv[0]);
         return 1;
     }
 
-    const char *hex_hash = argv[1];
-    int length = atoi(argv[2]);
-
-    if (length < 1 || length > 15) {
-        fprintf(stderr, "Error: length must be between 1 and 15\n");
+    if (length < 1 || length > MAX_PASSWORD_LEN) {
+        fprintf(stderr, "Error: length must be between 1 and %d\n", MAX_PASSWORD_LEN);
         return 1;
     }
 
@@ -284,20 +444,86 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    uint64_t keyspace = compute_keyspace(length);
+    /* ── Build the job: charset + fixed prefix/suffix ───────────────── */
+    const char *cs      = hex_mode ? hex_charset      : full_charset;
+    int         cs_size = hex_mode ? HEX_CHARSET_SIZE : FULL_CHARSET_SIZE;
+    const char *cs_name = hex_mode ? "0-9 a-f"        : "a-z A-Z 0-9";
+
+    int plen = (int)strlen(prefix_arg);
+    int slen = (int)strlen(suffix_arg);
+
+    if (plen > MAX_PASSWORD_LEN || slen > MAX_PASSWORD_LEN ||
+        plen + slen > length) {
+        fprintf(stderr,
+            "Error: prefix (%d) + suffix (%d) must not exceed length (%d)\n",
+            plen, slen, length);
+        return 1;
+    }
+
+    /* Validate that every fixed character belongs to the active charset */
+    for (int i = 0; i < plen; i++) {
+        if (char_in_charset(prefix_arg[i], cs, cs_size) < 0) {
+            fprintf(stderr,
+                "Error: prefix character '%c' is not in the %s charset\n",
+                prefix_arg[i], cs_name);
+            return 1;
+        }
+    }
+    for (int i = 0; i < slen; i++) {
+        if (char_in_charset(suffix_arg[i], cs, cs_size) < 0) {
+            fprintf(stderr,
+                "Error: suffix character '%c' is not in the %s charset\n",
+                suffix_arg[i], cs_name);
+            return 1;
+        }
+    }
+
+    job_t job;
+    job.charset      = cs;
+    job.charset_size = cs_size;
+    job.prefix_len   = plen;
+    job.suffix_len   = slen;
+    memcpy(job.prefix, prefix_arg, plen);
+    memcpy(job.suffix, suffix_arg, slen);
+    job.total_len    = length;
+    job.mid_len      = length - plen - slen;
+
+    int ks_overflow;
+    uint64_t keyspace = compute_keyspace(cs_size, job.mid_len, &ks_overflow);
+    if (ks_overflow) {
+        fprintf(stderr,
+            "Error: keyspace too large for %d brute-forced characters "
+            "(reduce length or pin more characters via --prefix/--suffix)\n",
+            job.mid_len);
+        return 1;
+    }
+
+    /* Build a human-readable pattern like "AZ????8" */
+    char pattern[80];
+    {
+        int k = 0;
+        for (int i = 0; i < plen; i++)        pattern[k++] = prefix_arg[i];
+        for (int i = 0; i < job.mid_len; i++) pattern[k++] = '?';
+        for (int i = 0; i < slen; i++)        pattern[k++] = suffix_arg[i];
+        pattern[k] = '\0';
+    }
 
     printf("\n");
     printf("  md5hack_cpu - CPU MD5 cracker (single-threaded)\n");
     printf("  ==============================================\n");
     printf("  Target  : %s\n", hex_hash);
     printf("  Length  : %d\n", length);
-    printf("  Charset : a-z A-Z 0-9 (%d chars)\n", CHARSET_SIZE);
+    printf("  Charset : %s (%d chars)\n", cs_name, cs_size);
+    if (plen || slen) {
+        printf("  Prefix  : \"%.*s\" (%d)\n", plen, prefix_arg, plen);
+        printf("  Suffix  : \"%.*s\" (%d)\n", slen, suffix_arg, slen);
+        printf("  Pattern : %s  (%d chars to find)\n", pattern, job.mid_len);
+    }
     printf("  Keyspace: %llu candidates\n",
            (unsigned long long)keyspace);
     printf("  ==============================================\n\n");
 
-    struct timespec t_start, t_now;
-    clock_gettime(CLOCK_MONOTONIC, &t_start);
+    double t_start = monotonic_seconds();
 
     /*
      * The main bruteforce loop: try every index from 0 to keyspace-1.
@@ -313,30 +539,28 @@ int main(int argc, char *argv[]) {
      * Progress is displayed every 10 million candidates to avoid
      * slowing down the loop with excessive printf calls.
      */
-    uint8_t password[16];
+    uint8_t password[64];
     uint32_t hash[4];
     int found = 0;
 
     for (uint64_t idx = 0; idx < keyspace; idx++) {
 
-        /* Generate candidate from index (base-62 conversion) */
-        index_to_password(idx, length, password);
+        /* Generate candidate: prefix + middle(idx) + suffix */
+        index_to_candidate(idx, &job, password);
 
-        /* Compute MD5 */
-        md5_hash(password, (uint32_t)length, hash);
+        /* Compute MD5 over the full (total_len) candidate */
+        md5_hash(password, (uint32_t)job.total_len, hash);
 
         /* Compare with target */
         if (hash[0] == target[0] && hash[1] == target[1] &&
             hash[2] == target[2] && hash[3] == target[3]) {
 
             /* Found it! */
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                           + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+            double elapsed = monotonic_seconds() - t_start;
 
-            char result[16];
-            for (int i = 0; i < length; i++) result[i] = (char)password[i];
-            result[length] = '\0';
+            char result[65];
+            for (int i = 0; i < job.total_len; i++) result[i] = (char)password[i];
+            result[job.total_len] = '\0';
 
             printf("\r  [100.0%%] %llu / %llu  |  %.2f MH/s  |  %.1fs\n\n",
                    (unsigned long long)(idx + 1),
@@ -351,9 +575,7 @@ int main(int argc, char *argv[]) {
 
         /* Progress display every 10 million candidates */
         if ((idx & 0xFFFFFF) == 0 && idx > 0) {
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            double elapsed = (t_now.tv_sec - t_start.tv_sec)
-                           + (t_now.tv_nsec - t_start.tv_nsec) * 1e-9;
+            double elapsed = monotonic_seconds() - t_start;
             double speed = idx / elapsed;
             double pct = 100.0 * idx / keyspace;
 
