@@ -59,8 +59,8 @@
  *    a message word, a sine constant, then rotates left.
  * 4. OUTPUT the final state as 4 concatenated 32-bit words (128 bits)
  *
- * For password bruteforcing, messages are always short (≤ 15 chars),
- * so we only ever need one 512-bit block — no loop required.
+ * Password candidates here are up to 64 characters, so the hash may
+ * span two 512-bit blocks; md5_hash loops over the blocks as needed.
  */
 
 #ifndef MD5_GPU_CUH
@@ -203,13 +203,12 @@ __device__ __forceinline__ uint32_t rotl(uint32_t x, uint32_t n) {
  *
  * Parameters:
  *   msg  : pointer to the message bytes (password candidate)
- *   len  : message length in bytes (must be ≤ 55)
+ *   len  : message length in bytes (up to MAX_PASSWORD_LEN = 64)
  *   out  : output array of 4 × uint32_t (128-bit MD5 digest)
  *
- * Limitations:
- *   - Only handles single-block messages (≤ 55 bytes after padding).
- *     This is fine for password cracking where passwords rarely exceed
- *     15 characters.
+ * Handles multi-block messages: candidates of 56–64 bytes span two
+ * 512-bit blocks, processed in a loop with the running state carried
+ * across blocks.
  *
  * Performance:
  *   - The entire function runs in GPU registers.
@@ -220,76 +219,65 @@ __device__ __forceinline__ uint32_t rotl(uint32_t x, uint32_t n) {
  */
 __device__ void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
 
-    /* ── Step 1: Build the padded message block ─────────────────────
+    /* ── Multi-block MD5 with standard RFC 1321 padding ─────────────
      *
-     * MD5 padding rules (RFC 1321 §3.1–3.2):
+     * The message is processed in 512-bit (64-byte) blocks:
      *
-     *   [message bytes] [0x80] [00 00 ... 00] [length in bits as 64-bit LE]
-     *   |← msg_len →|  |←1→|  |← padding →|  |←────── 8 bytes ──────→|
-     *   |←──────────────── total: 64 bytes (512 bits) ────────────────→|
+     *   [message bytes] [0x80] [00 ... 00] [bit length as 64-bit LE]
      *
-     * The 0x80 byte marks the end of the message (it's a "1" bit followed
-     * by 7 zero bits). Then we pad with zeros until we reach byte 56,
-     * leaving room for the 8-byte length field at the end.
-     *
-     * Example for "abc" (3 bytes):
-     *   Bytes 0–2:  'a' 'b' 'c'
-     *   Byte  3:    0x80 (end marker)
-     *   Bytes 4–55: 0x00 (zero padding)
-     *   Bytes 56–63: 0x18 0x00 ... (24 bits = 3 bytes × 8, little-endian)
+     * Short candidates (≤ 55 bytes) fit in a single block; 56–64 byte
+     * candidates span two blocks. The running state (h0..h3) is carried
+     * across blocks — the Merkle–Damgård construction.
      */
-    uint32_t M[16];
+    uint32_t h0 = 0x67452301;
+    uint32_t h1 = 0xefcdab89;
+    uint32_t h2 = 0x98badcfe;
+    uint32_t h3 = 0x10325476;
 
-    /* Zero the entire 64-byte block (16 × 32-bit words) */
-    #pragma unroll
-    for (int i = 0; i < 16; i++) M[i] = 0;
+    /* Smallest block count whose capacity covers len + 9 padding bytes */
+    uint32_t nblocks = (len + 8) / 64 + 1;
+    uint64_t bitlen  = (uint64_t)len * 8;
 
-    /*
-     * Pack message bytes into 32-bit words in little-endian order.
-     *
-     * MD5 uses little-endian byte order within each 32-bit word:
-     *   - Byte 0 goes to bits 0–7 of M[0]
-     *   - Byte 1 goes to bits 8–15 of M[0]
-     *   - Byte 2 goes to bits 16–23 of M[0]
-     *   - Byte 3 goes to bits 24–31 of M[0]
-     *   - Byte 4 goes to bits 0–7 of M[1]
-     *   - ...
-     *
-     * The expression (i >> 2) selects which word, and
-     * ((i & 3) << 3) selects which byte position within the word.
-     */
-    for (uint32_t i = 0; i < len; i++) {
-        M[i >> 2] |= (uint32_t)msg[i] << ((i & 3) << 3);
-    }
+    for (uint32_t blk = 0; blk < nblocks; blk++) {
+        uint32_t M[16];
 
-    /* Append the 0x80 end-of-message marker */
-    M[len >> 2] |= (uint32_t)0x80 << ((len & 3) << 3);
+        /* Zero the 64-byte block (16 × 32-bit words) */
+        #pragma unroll
+        for (int i = 0; i < 16; i++) M[i] = 0;
 
-    /*
-     * Append the original message length in BITS as a 64-bit little-endian
-     * integer at the end of the block (words 14 and 15).
-     *
-     * For a 6-byte message: 6 × 8 = 48 bits → M[14] = 48, M[15] = 0.
-     * M[15] stays zero (already cleared) since our messages are short.
-     */
-    M[14] = len << 3;
+        /*
+         * Fill this block in little-endian word order: message bytes,
+         * the 0x80 end marker at byte offset 'len', zeros elsewhere.
+         * (i >> 2) selects the word, ((i & 3) << 3) the byte position.
+         */
+        uint32_t base = blk * 64;
+        for (uint32_t i = 0; i < 64; i++) {
+            uint32_t gi = base + i;
+            uint32_t bval;
+            if (gi < len)        bval = msg[gi];
+            else if (gi == len)  bval = 0x80;
+            else                 bval = 0;
+            M[i >> 2] |= bval << ((i & 3) << 3);
+        }
 
-    /* ── Step 2: Initialize MD5 state variables ─────────────────────
-     *
-     * These are the "magic" initial values defined in RFC 1321 §3.3.
-     * They are the same for every MD5 computation and were chosen
-     * (somewhat arbitrarily) by the algorithm's designer.
-     *
-     * In little-endian hex:
-     *   a = 01 23 45 67    stored as 0x67452301
-     *   b = 89 ab cd ef    stored as 0xefcdab89
-     *   c = fe dc ba 98    stored as 0x98badcfe
-     *   d = 76 54 32 10    stored as 0x10325476
-     */
-    uint32_t a = 0x67452301;
-    uint32_t b = 0xefcdab89;
-    uint32_t c = 0x98badcfe;
-    uint32_t d = 0x10325476;
+        /*
+         * The original message length in BITS, as a 64-bit little-endian
+         * integer, lives in words 14–15 of the FINAL block only.
+         */
+        if (blk == nblocks - 1) {
+            M[14] = (uint32_t)(bitlen & 0xffffffffu);
+            M[15] = (uint32_t)(bitlen >> 32);
+        }
+
+        /* ── Per-block working state, seeded from the running hash ──
+         *
+         * The RFC 1321 initial values 0x67452301, 0xefcdab89,
+         * 0x98badcfe, 0x10325476 seed the first block via h0..h3.
+         */
+        uint32_t a = h0;
+        uint32_t b = h1;
+        uint32_t c = h2;
+        uint32_t d = h3;
 
     /* ── Step 3: 64 rounds of mixing ────────────────────────────────
      *
@@ -398,10 +386,21 @@ __device__ void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
      *   out[2] = next 32 bits → characters 16–23
      *   out[3] = high 32 bits → characters 24–31
      */
-    out[0] = a + 0x67452301;
-    out[1] = b + 0xefcdab89;
-    out[2] = c + 0x98badcfe;
-    out[3] = d + 0x10325476;
+        /* Fold this block's result into the running state */
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+    }
+
+    /*
+     * Produce the final 128-bit digest, 4 × 32-bit words little-endian:
+     *   out[0] → first 8 hex chars, out[3] → last 8 hex chars.
+     */
+    out[0] = h0;
+    out[1] = h1;
+    out[2] = h2;
+    out[3] = h3;
 }
 
 #endif /* MD5_GPU_CUH */

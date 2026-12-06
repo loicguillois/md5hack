@@ -188,7 +188,7 @@ __global__ void bruteforce_kernel(uint64_t offset,
      * The middle is the index written in base d_charset_size; the fixed
      * prefix/suffix come from constant memory (see charset.cuh).
      */
-    uint8_t password[16];
+    uint8_t password[64];
     index_to_candidate(idx, password);
 
     /*
@@ -276,10 +276,15 @@ static int hex_to_hash(const char *hex, uint32_t out[4]) {
  *
  * uint64_t can hold up to 62^10 ≈ 8.4 × 10^17 before overflow.
  */
-static uint64_t compute_keyspace(int charset_size, int mid_len) {
+static uint64_t compute_keyspace(int charset_size, int mid_len, int *overflow) {
     uint64_t total = 1;
+    *overflow = 0;
     for (int i = 0; i < mid_len; i++) {
-        total *= charset_size;
+        if (total > UINT64_MAX / (uint64_t)charset_size) {
+            *overflow = 1;
+            return 0;
+        }
+        total *= (uint64_t)charset_size;
     }
     return total;
 }
@@ -420,8 +425,8 @@ int main(int argc, char *argv[]) {
 
     /* Upload the active charset and the fixed prefix/suffix + lengths
      * into constant memory, where every thread reads them cheaply. */
-    uint8_t h_prefix[16] = {0};
-    uint8_t h_suffix[16] = {0};
+    uint8_t h_prefix[64] = {0};
+    uint8_t h_suffix[64] = {0};
     for (int i = 0; i < plen; i++) h_prefix[i] = (uint8_t)prefix_arg[i];
     for (int i = 0; i < slen; i++) h_suffix[i] = (uint8_t)suffix_arg[i];
 
@@ -436,15 +441,25 @@ int main(int argc, char *argv[]) {
 
     char *d_result;
     int *d_found;
-    cudaMalloc(&d_result, 16);
+    cudaMalloc(&d_result, 128);
     cudaMalloc(&d_found, sizeof(int));
     cudaMemset(d_found, 0, sizeof(int));
 
     /* Compute the number of candidates to test (N^mid_len) */
-    uint64_t keyspace = compute_keyspace(cs_size, mid_len);
+    int ks_overflow;
+    uint64_t keyspace = compute_keyspace(cs_size, mid_len, &ks_overflow);
+    if (ks_overflow) {
+        fprintf(stderr,
+            "Error: keyspace too large for %d brute-forced characters "
+            "(reduce length or pin more characters via --prefix/--suffix)\n",
+            mid_len);
+        cudaFree(d_result);
+        cudaFree(d_found);
+        return 1;
+    }
 
     /* Build a human-readable pattern like "AZ????8" */
-    char pattern[32];
+    char pattern[80];
     {
         int k = 0;
         for (int i = 0; i < plen; i++)    pattern[k++] = prefix_arg[i];
@@ -550,7 +565,7 @@ int main(int argc, char *argv[]) {
      * (GPU memory). We copy it back to host memory with cudaMemcpy.
      */
     if (h_found) {
-        char h_result[16] = {0};
+        char h_result[128] = {0};
         cudaMemcpy(h_result, d_result, total_len, cudaMemcpyDeviceToHost);
         h_result[total_len] = '\0';
 

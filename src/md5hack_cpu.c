@@ -116,33 +116,53 @@ static const uint32_t T[64] = {
 };
 
 /*
- * md5_hash — Compute MD5 of a short message (≤ 55 bytes)
+ * md5_hash — Compute the MD5 digest of a message up to MAX_PASSWORD_LEN bytes
  *
- * Identical algorithm to the GPU version:
- *   1. Pad message into a 512-bit block
- *   2. Initialize state (a, b, c, d)
- *   3. Run 64 rounds of mixing
- *   4. Output final state
+ * Processes the message in 512-bit (64-byte) blocks with standard RFC 1321
+ * padding, so messages that span two blocks (56–64+ bytes) are handled
+ * correctly — not just the single-block (≤ 55 byte) case.
+ *
+ * Identical algorithm to the GPU version (md5_gpu.cuh).
  */
 static void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
-    uint32_t M[16];
-    int i;
+    /* Running MD5 state (RFC 1321 initial values) */
+    uint32_t h0 = 0x67452301;
+    uint32_t h1 = 0xefcdab89;
+    uint32_t h2 = 0x98badcfe;
+    uint32_t h3 = 0x10325476;
 
-    /* Zero the message block and pack input bytes (little-endian) */
-    for (i = 0; i < 16; i++) M[i] = 0;
-    for (i = 0; i < (int)len; i++) {
-        M[i >> 2] |= (uint32_t)msg[i] << ((i & 3) << 3);
-    }
+    /* Number of 64-byte blocks after padding (0x80 marker + 8-byte length):
+     * the smallest count whose capacity covers len + 9 bytes. */
+    uint32_t nblocks = (len + 8) / 64 + 1;
+    uint64_t bitlen  = (uint64_t)len * 8;
 
-    /* MD5 padding: 0x80 marker + length in bits at position 14 */
-    M[len >> 2] |= (uint32_t)0x80 << ((len & 3) << 3);
-    M[14] = len << 3;
+    for (uint32_t blk = 0; blk < nblocks; blk++) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; i++) M[i] = 0;
 
-    /* Initial hash values (RFC 1321) */
-    uint32_t a = 0x67452301;
-    uint32_t b = 0xefcdab89;
-    uint32_t c = 0x98badcfe;
-    uint32_t d = 0x10325476;
+        /* Fill this block: message bytes, the 0x80 end marker at byte
+         * offset 'len', zero padding elsewhere (little-endian word order). */
+        uint32_t base = blk * 64;
+        for (uint32_t i = 0; i < 64; i++) {
+            uint32_t gi = base + i;
+            uint32_t bval;
+            if (gi < len)        bval = msg[gi];
+            else if (gi == len)  bval = 0x80;
+            else                 bval = 0;
+            M[i >> 2] |= bval << ((i & 3) << 3);
+        }
+
+        /* The 64-bit message length (in bits) goes in the final block */
+        if (blk == nblocks - 1) {
+            M[14] = (uint32_t)(bitlen & 0xffffffffu);
+            M[15] = (uint32_t)(bitlen >> 32);
+        }
+
+        /* Per-block working state, seeded from the running hash */
+        uint32_t a = h0;
+        uint32_t b = h1;
+        uint32_t c = h2;
+        uint32_t d = h3;
 
     /* Round 1: F function */
     MD5_STEP(F, a, b, c, d, M[ 0],  7, T[ 0])
@@ -217,10 +237,17 @@ static void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
     MD5_STEP(I, b, c, d, a, M[ 9], 21, T[63])
 
     /* Final addition */
-    out[0] = a + 0x67452301;
-    out[1] = b + 0xefcdab89;
-    out[2] = c + 0x98badcfe;
-    out[3] = d + 0x10325476;
+        /* Merkle–Damgård: fold this block's result into the running state */
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+    }
+
+    out[0] = h0;
+    out[1] = h1;
+    out[2] = h2;
+    out[3] = h3;
 }
 
 /* ═══════════════════════════════════════════════════════════════════════
@@ -238,7 +265,7 @@ static void md5_hash(const uint8_t *msg, uint32_t len, uint32_t out[4]) {
 
 #define FULL_CHARSET_SIZE 62
 #define HEX_CHARSET_SIZE  16
-#define MAX_PASSWORD_LEN  15
+#define MAX_PASSWORD_LEN  64
 
 static const char full_charset[FULL_CHARSET_SIZE] = {
     'a','b','c','d','e','f','g','h','i','j','k','l','m',
@@ -269,9 +296,9 @@ static int char_in_charset(char c, const char *cs, int n) {
 typedef struct {
     const char *charset;      /* active charset                         */
     int   charset_size;       /* number of characters in it             */
-    uint8_t prefix[16];       /* fixed leading characters               */
+    uint8_t prefix[64];       /* fixed leading characters               */
     int   prefix_len;
-    uint8_t suffix[16];       /* fixed trailing characters              */
+    uint8_t suffix[64];       /* fixed trailing characters              */
     int   suffix_len;
     int   mid_len;            /* number of brute-forced middle chars    */
     int   total_len;          /* prefix_len + mid_len + suffix_len      */
@@ -317,11 +344,17 @@ static int hex_to_hash(const char *hex, uint32_t out[4]) {
     return 0;
 }
 
-/* Compute charset_size^mid_len (the number of candidates to test) */
-static uint64_t compute_keyspace(int charset_size, int mid_len) {
+/* Compute charset_size^mid_len (the number of candidates to test).
+ * Sets *overflow to 1 if the result does not fit in uint64_t. */
+static uint64_t compute_keyspace(int charset_size, int mid_len, int *overflow) {
     uint64_t total = 1;
+    *overflow = 0;
     for (int i = 0; i < mid_len; i++) {
-        total *= charset_size;
+        if (total > UINT64_MAX / (uint64_t)charset_size) {
+            *overflow = 1;
+            return 0;
+        }
+        total *= (uint64_t)charset_size;
     }
     return total;
 }
@@ -455,10 +488,18 @@ int main(int argc, char *argv[]) {
     job.total_len    = length;
     job.mid_len      = length - plen - slen;
 
-    uint64_t keyspace = compute_keyspace(cs_size, job.mid_len);
+    int ks_overflow;
+    uint64_t keyspace = compute_keyspace(cs_size, job.mid_len, &ks_overflow);
+    if (ks_overflow) {
+        fprintf(stderr,
+            "Error: keyspace too large for %d brute-forced characters "
+            "(reduce length or pin more characters via --prefix/--suffix)\n",
+            job.mid_len);
+        return 1;
+    }
 
     /* Build a human-readable pattern like "AZ????8" */
-    char pattern[32];
+    char pattern[80];
     {
         int k = 0;
         for (int i = 0; i < plen; i++)        pattern[k++] = prefix_arg[i];
@@ -498,7 +539,7 @@ int main(int argc, char *argv[]) {
      * Progress is displayed every 10 million candidates to avoid
      * slowing down the loop with excessive printf calls.
      */
-    uint8_t password[16];
+    uint8_t password[64];
     uint32_t hash[4];
     int found = 0;
 
@@ -517,7 +558,7 @@ int main(int argc, char *argv[]) {
             /* Found it! */
             double elapsed = monotonic_seconds() - t_start;
 
-            char result[16];
+            char result[65];
             for (int i = 0; i < job.total_len; i++) result[i] = (char)password[i];
             result[job.total_len] = '\0';
 
