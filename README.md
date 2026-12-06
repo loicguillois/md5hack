@@ -79,6 +79,28 @@ make gpu
 make cpu
 ```
 
+### Windows
+
+The CPU version is portable C and builds on Windows with no changes. Using
+the **MSVC** compiler (from the "x64 Native Tools Command Prompt for VS"):
+
+```bat
+cl /O2 /Fe:md5hack_cpu.exe src\md5hack_cpu.c
+md5hack_cpu.exe 202cb962ac59075b964b07152d234b70 3
+```
+
+Or with **MinGW-w64** (gcc on Windows):
+
+```bat
+gcc -O3 -std=c99 -o md5hack_cpu.exe src\md5hack_cpu.c
+```
+
+Prebuilt Windows binaries (`md5hack_cpu-windows-x64.exe`) are attached to each
+[release](../../releases) and to every CI run (see the *Windows version (MSVC)*
+job under [Actions](../../actions)). The GPU/CUDA version is not built for
+Windows here, but the same `main.cu` compiles with `nvcc` on Windows if the
+CUDA toolkit is installed.
+
 ## Project structure
 
 ```
