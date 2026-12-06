@@ -37,7 +37,7 @@ Both versions share the same command line:
 | Argument | Meaning |
 |---|---|
 | `<md5_hash>` | 32-character hex MD5 hash to crack |
-| `<length>` | **total** password length (1–15) |
+| `<length>` | **total** password length (1–64) |
 | `--hex` | use the `0-9 a-f` charset (16 chars) instead of `a-z A-Z 0-9` |
 | `--prefix STR` | fix the leading characters — only the middle is brute-forced |
 | `--suffix STR` | fix the trailing characters — only the middle is brute-forced |
@@ -46,6 +46,12 @@ Both versions share the same command line:
 and `--suffix 8`, only the 3 middle characters (`AZ???8`) are searched. Their
 characters must belong to the active charset (so with `--hex`, only `0-9 a-f`
 are accepted).
+
+Lengths up to **64** are supported (the MD5 core handles the two 512-bit
+blocks this requires). Note that brute force is only feasible for a small
+number of *variable* characters — a long password is realistic only when most
+of it is pinned with `--prefix`/`--suffix`. If the remaining keyspace would
+overflow 64 bits, the program stops with an error instead of searching.
 
 ### Examples
 

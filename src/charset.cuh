@@ -79,7 +79,7 @@
 #define FULL_CHARSET_SIZE 62
 #define HEX_CHARSET_SIZE  16
 #define MAX_CHARSET_SIZE  62   /* buffer size for the active charset   */
-#define MAX_PASSWORD_LEN  15
+#define MAX_PASSWORD_LEN  64
 
 /*
  * Host-side charset tables. The active one (default or --hex) is copied
@@ -121,9 +121,9 @@ static int char_in_charset(char c, const char *cs, int n) {
  */
 __constant__ char    d_charset[MAX_CHARSET_SIZE];
 __constant__ int     d_charset_size;
-__constant__ uint8_t d_prefix[16];
+__constant__ uint8_t d_prefix[64];
 __constant__ int     d_prefix_len;
-__constant__ uint8_t d_suffix[16];
+__constant__ uint8_t d_suffix[64];
 __constant__ int     d_suffix_len;
 __constant__ int     d_mid_len;    /* number of brute-forced middle chars */
 __constant__ int     d_total_len;  /* prefix_len + mid_len + suffix_len   */
